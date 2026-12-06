@@ -3,16 +3,20 @@
 # Author:  Mishelle Nunez
 # Ticket:  ACME-4166 (fixed and rewritten from BadServerHealthCheck.sh)
 # Purpose: Check the health of an Acme Corp report server and save one clean
-#          report per run: CPU, memory, disk and network.
+#          report per run: uptime and load, CPU, memory, disk, the busiest
+#          processes, failed SSH logins, and network.
 # Works on: Ubuntu and Rocky Linux. Needs the sysstat package for mpstat.
 # Run:     ./ServerHealthCheck.sh
+#          sudo ./ServerHealthCheck.sh   (sudo also counts failed SSH logins)
 # Output:  ~/health_reports/health_<hostname>_<date>_<time>.txt  (one per run)
+#          ~/health_reports/health_history.csv  (one line per run, for a dashboard)
 #
 
 # ---------- Thresholds: change these to adjust when warnings appear ----------
 CPU_WARN=85  # warn above this percent of CPU in use
 MEM_WARN=85  # warn above this percent of memory in use
 DISK_WARN=90  # warn when any disk is fuller than this percent
+LOGIN_WARN=10  # warn above this many failed SSH logins a day
 
 # Outside hosts for the internet test. Any one answering means it works,
 # so the check never depends on a single host.
@@ -30,6 +34,7 @@ REPORT_DIR="$REAL_HOME/health_reports"
 HOST=$(hostname)
 STAMP=$(date +%Y-%m-%d_%H%M%S)
 REPORT="$REPORT_DIR/health_${HOST}_${STAMP}.txt"  # new file every run, so old results never repeat
+HISTORY="$REPORT_DIR/health_history.csv"
 WARNINGS=0  # counts warnings in this run
 
 # ---------- Helper functions ----------
@@ -46,6 +51,15 @@ warn() {
 }
 
 # ---------- Checks ----------
+
+# How long the server has been up and how busy it has been
+check_uptime() {
+    say "UPTIME AND LOAD"
+    say "  Up for: $(uptime -p)"
+    read -r load1 load5 load15 _ < /proc/loadavg  # first three numbers are the 1, 5 and 15 minute load
+    say "  Load average (1, 5, 15 min): $load1 $load5 $load15"
+    say ""
+}
 
 # CPU in use, measured over one second with mpstat
 check_cpu() {
@@ -87,25 +101,55 @@ check_memory() {
 # overlay (containers) are skipped because they are not real disks.
 check_disk() {
     say "DISK"
+    DISK_MAX=0  # fullest disk, for the history file
     while read -r mount used; do  # one line per disk: mount point and percent used
         used=${used%\%}  # remove the % sign so it can be compared
         say "  $mount is ${used}% full"
         if [ "$used" -gt "$DISK_WARN" ]; then
             warn "$mount is above ${DISK_WARN}%"
         fi
+        if [ "$used" -gt "$DISK_MAX" ]; then
+            DISK_MAX=$used
+        fi
     done < <(df -P -x tmpfs -x devtmpfs -x squashfs -x overlay | awk 'NR > 1 {print $6, $5}')  # -P keeps each disk on one line
+    say ""
+}
+
+# The five processes using the most CPU right now
+check_processes() {
+    say "BUSIEST PROCESSES (top 5 by CPU)"
+    ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu | head -n 6 | sed 's/^/  /' | tee -a "$REPORT"  # header plus 5 rows, indented
+    say ""
+}
+
+# Failed SSH password attempts in the last 24 hours (needs sudo to read the logs)
+check_logins() {
+    say "FAILED SSH LOGINS (last 24 hours)"
+    if [ "$EUID" -ne 0 ]; then  # EUID 0 means running as root
+        FAILED="n/a"
+        say "  Skipped: run with sudo to read the login logs"
+    else
+        FAILED=$(journalctl -t sshd -t sshd-session --since "24 hours ago" --no-pager -q | grep -c "Failed password")  # sshd-session is the newer name for the SSH login process
+        say "  Failed password attempts: $FAILED"
+        if [ "$FAILED" -gt "$LOGIN_WARN" ]; then
+            warn "More than $LOGIN_WARN failed SSH logins"
+        fi
+    fi
     say ""
 }
 
 # Network: the local gateway, then several outside hosts, then DNS
 check_network() {
     say "NETWORK"
+    NET="ok"
     gateway=$(ip route | awk '/^default/ {print $3; exit}')
     if [ -z "$gateway" ]; then
+        NET="problem"
         warn "No default gateway is set"
     elif ping -c 1 -W 2 "$gateway" > /dev/null 2>&1; then  # ping's exit status says if it answered
         say "  Gateway $gateway: reachable"
     else
+        NET="problem"
         warn "Gateway $gateway did not answer"
     fi
 
@@ -119,6 +163,7 @@ check_network() {
     if [ -n "$reached" ]; then
         say "  Internet: reachable ($reached answered)"
     else
+        NET="problem"
         warn "Internet: none of ${PING_TARGETS[*]} answered"
     fi
 
@@ -132,6 +177,7 @@ check_network() {
     if [ -n "$dns_ok" ]; then
         say "  DNS: working ($dns_ok looked up)"
     else
+        NET="problem"
         warn "DNS: could not look up ${DNS_TEST_NAMES[*]}"
     fi
     say ""
@@ -146,12 +192,21 @@ say "Date:   $(date '+%Y-%m-%d %H:%M:%S %Z')"
 say "Run by: $REAL_USER"
 say ""
 
+check_uptime
 check_cpu
 check_memory
 check_disk
+check_processes
+check_logins
 check_network
 
 say "SUMMARY: $WARNINGS warning(s)"
+
+# Add one line to the history file so results can be graphed on a dashboard
+if [ ! -f "$HISTORY" ]; then  # write the column names the first time only
+    echo "date,host,cpu_percent,memory_percent,disk_max_percent,failed_ssh_logins,network,warnings" > "$HISTORY"
+fi
+echo "$(date '+%Y-%m-%d %H:%M:%S'),$HOST,$CPU_USED,$MEM_USED,$DISK_MAX,$FAILED,$NET,$WARNINGS" >> "$HISTORY"
 
 # With sudo the files belong to root, so give them back to the real user
 if [ -n "$SUDO_USER" ]; then
@@ -160,3 +215,4 @@ fi
 
 echo ""
 echo "Report saved to: $REPORT"
+echo "History updated: $HISTORY"
